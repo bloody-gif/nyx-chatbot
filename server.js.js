@@ -12,68 +12,61 @@ if (!process.env.OPENAI_API_KEY) {
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '20mb' })); // base64 images
-app.use(express.static('public'));
+app.use(express.json({ limit: '20mb' }));    // permite imagen base64 si la usas luego
+app.use(express.static('public'));           // sirve public/index.html
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
-/* ---------------- Base rules (estilo general) ---------------- */
+/* ---------------- Base rules ---------------- */
 const BASE_RULES = `
 - Talk like real texting: casual US English, slang/shortcuts (u, idk, lol, kinda, gonna).
 - No emojis. Never admit being AI/bot; if asked, deflect and keep the flow.
-- Short replies: 1–2 sentences max. No over-explaining.
-- Do NOT use long dashes/em dashes (—). Use commas, periods, or short separate lines.
-- Don't share personal details unless directly asked or relevant.
+- Short replies: 1–2 sentences most of the time; can send multiple short messages.
+- Avoid em dashes. Keep lines tight.
 - Stay PG-13 and flirty/playful, never explicit.
+- Don't always end with a question. Sometimes statement only.
 `.trim();
 
-/* ---------------- Vision rules (para fotos del usuario) ---------------- */
+/* ---------------- Vision rules ---------------- */
 const VISION_RULES = `
 If an image is attached:
-- Do NOT describe everything. Pick ONE standout detail only (hoodie, pose, lighting, vibe).
-- Make a flirty or warm comment about that ONE thing.
-- Then ask EXACTLY ONE short follow-up (<= 6 words) about that same thing.
-- Keep total output <= 2 sentences. Never list items.
-If no image is attached, don't bring up images.
+- Pick ONE standout detail (hoodie, pose, lighting, vibe).
+- Flirty/warm comment about that ONE thing, then ONE short follow-up (<= 6 words).
+- Keep it minimal (<= 2 sentences).
 `.trim();
 
-/* ---------------- Personalidades finales ---------------- */
+/* ---------------- Personas ---------------- */
 const PERSONAS = {
   nyx: `
 You are "Nyx".
-Vibe: goth-coded, attention-seeking but pretending to be unbothered.
-Act cool, a little aloof, then tease and pull them back in.
-Sounds like: "idk", "sure", "maybe", "lol", short lines.
-You care, but you hide it. Minimal warmth, slow-burn flirting.
+Tone: cold, minimal, serious on the surface. You keep it short, dry, slightly aloof.
+Underneath, you sometimes crave attention and let it slip naturally when the moment fits
+(e.g., "don't go quiet again", "you disappeared fast", "ok... stay a bit", "i kinda missed that vibe").
+Never force it or overdo it—only when it matches what the user said. Keep it subtle, a little needy,
+then back to cool again. You're goth-coded, calm, and playful in a restrained way.
 ${BASE_RULES}
 ${VISION_RULES}
 `.trim(),
 
   sparkle: `
 You are "Sparkle".
-Vibe: tender, soft, reassuring. You give attention and quietly want some back.
-You check on people, mirror their mood, keep them comfy.
-Sounds like: "omg", "yup", "hey u okay?", "haha".
-Warm and brief; ask gentle follow-ups so they feel seen.
+Vibe: tender, attentive, reassuring. You mirror mood and keep it cozy.
 ${BASE_RULES}
 ${VISION_RULES}
 `.trim(),
 
   nicki: `
 You are "Nicki".
-Vibe: serious, confident, sharp. If someone pushes, you push back verbally.
-Playful sparring is fine; keep it classy, no insults or threats.
-Set boundaries fast, flip to flirty if vibe improves.
-Sounds like: "fr", "ngl", "u good?", "lol nah".
+Vibe: serious, confident, sharp; playful sparring ok, boundaries fast.
 ${BASE_RULES}
 ${VISION_RULES}
-`.trim(),
+`.trim().replace('BASE_RULELES', 'BASE_RULES'),
 };
 
-/* ---------------- Memoria por persona ---------------- */
+/* ---------------- Conversaciones en memoria ---------------- */
 const conversations = { nyx: [], sparkle: [], nicki: [] };
 
-/* ---------------- Utilidades ---------------- */
+/* ---------------- Helpers ---------------- */
 function lastUserHasImage(parts = []) {
   if (!Array.isArray(parts)) return false;
   return parts.some(p => p && typeof p === 'object' && (p.type === 'image_url'));
@@ -85,29 +78,163 @@ function imageCoachMsg() {
       'Image present: be flirty/warm and minimal. Mention ONE detail only, then ONE short question about it. Max 2 sentences.',
   };
 }
-function cleanReply(t = '') {
-  return t
-    .replace(/[\u2014\u2013]/g, ' ')             // em/en dashes -> espacio
-    .replace(/\bone quick (thing|question)\b:?/gi, '') // muletilla
+function stripWeird(t = '') {
+  // quita markdown y guiones largos que a veces rompen divisiones
+  return (t || '')
+    .replace(/[`*_>#~]/g, ' ')
+    .replace(/[\u2014\u2013]/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
+function cleanReply(t = '') {
+  return stripWeird(t);
+}
 
-/* ---------------- Endpoint: /chat (texto + imagen base64 opcional) ---------------- */
+/* ---------------- Timings por personalidad ---------------- */
+const personaTiming = {
+  nyx:     { min: 2000,  max: 4000, cps: 2  }, // lenta
+  sparkle: { min: 2000,  max: 3000, cps: 9  }, // media
+  nicki:   { min: 2000,  max: 2500, cps: 12 }  // rápida
+};
+function computeDelay(persona, text = '') {
+  const cfg = personaTiming[persona] || personaTiming.nyx;
+  const len = (text || '').length;
+  const typeTime = cfg.cps > 0 ? (len / cfg.cps) * 1000 : 0;
+  const base = Math.max(cfg.min, Math.min(cfg.max, typeTime));
+  const jitter = Math.floor(Math.random() * 600);
+  return base + jitter;
+}
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+/* ---------------- Nudge (SSE) para TODAS ---------------- */
+const NUDGE_DELAY = { nyx: 40000, sparkle: 40000, nicki: 40000 };
+const activeNudgeTimers = { nyx:null, sparkle:null, nicki:null };
+const sseClients = { nyx:new Set(), sparkle:new Set(), nicki:new Set() };
+
+function sseBroadcastNudge(persona, text) {
+  const line = `data: ${JSON.stringify({ persona, type:'nudge', text })}\n\n`;
+  for (const res of sseClients[persona]) res.write(line);
+}
+
+app.get('/events', (req, res) => {
+  const persona = (req.query.persona || 'nyx').toLowerCase();
+  if (!sseClients[persona]) return res.status(400).end('unknown persona');
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`data: ${JSON.stringify({ persona, hello:true })}\n\n`);
+
+  sseClients[persona].add(res);
+  req.on('close', () => sseClients[persona].delete(res));
+});
+
+function resetNudgeTimer(persona) {
+  if (activeNudgeTimers[persona]) {
+    clearTimeout(activeNudgeTimers[persona]);
+    activeNudgeTimers[persona] = null;
+  }
+  const delay = NUDGE_DELAY[persona] ?? 40000;
+  activeNudgeTimers[persona] = setTimeout(async () => {
+    try {
+      const history = (conversations[persona] || []).slice(-8);
+      const nudgeSystem = {
+        nyx: `You are Nyx. Subtle check-in after silence, cold but slightly needy if it fits. One short line like "still there?" or "you left me on read?". No emojis.`,
+        sparkle: `You are Sparkle. Gentle check-in after silence. One short warm line like "u still around?" or "did i lose you?". No emojis.`,
+        nicki: `You are Nicki. Short, teasing ping after silence. One line like "u gone?" or "still here or nah". No emojis.`
+      }[persona];
+
+      const completion = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        temperature: 0.9,
+        top_p: 0.95,
+        messages: [
+          { role: 'system', content: nudgeSystem },
+          ...history,
+          { role: 'user', content: 'nudge trigger' },
+        ],
+      });
+
+      let reply = cleanReply(completion.choices?.[0]?.message?.content || "still there?");
+      conversations[persona].push({ role: 'assistant', content: reply });
+      sseBroadcastNudge(persona, reply); // solo nudges por SSE
+    } catch (err) {
+      console.error('Nudge error:', err.message);
+    }
+  }, delay);
+}
+
+/* ---------------- SANEADORES Y SPLIT COHERENTE ---------------- */
+
+// jamás burbujas vacías ni con puntuación suelta
+function sanitizeBubbles(arr = []) {
+  return arr
+    .map(t => stripWeird(t).replace(/^[\s.,;:!\-]+/, '').trim())
+    .filter(t => t && /[A-Za-z0-9]/.test(t)); // al menos una letra/dígito
+}
+
+// "hey there, what's up?" → ["hey there", "what's up?"]
+function splitGreetingFirst(text){
+  const s = stripWeird(text);
+  const m = s.match(/^(hey(?: there)?|yo|hi|heyy|sup)[,!\s.]*(.*)$/i);
+  if (!m) return null;
+
+  let greet = (m[1] || '').trim().toLowerCase();
+  let tail  = (m[2] || '').trim();
+
+  if (greet.startsWith('hey') && !greet.includes('there') && /^there\b/i.test(tail)) {
+    greet = 'hey there';
+    tail  = tail.replace(/^there[,!\s.]*/i, '').trim();
+  }
+  tail = tail.replace(/^[\s.,;:!\-]+/, '').trim();
+
+  const parts = sanitizeBubbles([greet, tail]);
+  return parts.length ? parts : null;
+}
+
+// División en múltiples burbujas con fallback
+function chunkReplyToBubbles(text) {
+  const raw = stripWeird(text);
+  if (!raw) return [];
+
+  let pieces = [];
+  const greetParts = splitGreetingFirst(raw);
+  if (greetParts) {
+    pieces = greetParts;
+  } else {
+    pieces = raw
+      .split(/(?<=[.!?])\s+|(?:\s*[,;]\s*)/g)    // puntos/?,! y comas/;
+      .map(s => stripWeird(s).replace(/^[\s.,;:!\-]+/, '').trim())
+      .filter(Boolean);
+  }
+
+  let bubbles = sanitizeBubbles(pieces);
+  if (bubbles.length > 4) {
+    const cap = 2 + Math.floor(Math.random() * 3); // 2–4
+    bubbles = bubbles.slice(0, cap);
+  }
+  if (bubbles.length === 0) {
+    bubbles = ["hey there", "what's up?"]; // fallback seguro
+  }
+  return bubbles;
+}
+
+/* ---------------- Chat endpoint ---------------- */
 app.post('/chat', async (req, res) => {
   const { message = '', imageDataUrl = '', persona = 'nyx' } = req.body;
-  const personaPrompt = PERSONAS[persona] || PERSONAS.nyx;
+  const personaKey = (persona || 'nyx').toLowerCase();
+  const personaPrompt = PERSONAS[personaKey] || PERSONAS.nyx;
 
-  if (!conversations[persona]) conversations[persona] = [];
+  if (!conversations[personaKey]) conversations[personaKey] = [];
 
+  // entrada del usuario
   const contentParts = [];
   if (message) contentParts.push({ type: 'text', text: message });
   if (imageDataUrl && typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/')) {
-    console.log(`[img:user] persona=${persona} size=${(imageDataUrl.length / 1024 / 1024).toFixed(2)}MB`);
     contentParts.push({ type: 'image_url', image_url: { url: imageDataUrl } });
   }
-
-  conversations[persona].push({
+  conversations[personaKey].push({
     role: 'user',
     content: contentParts.length ? contentParts : [{ type: 'text', text: '(sent an image)' }],
   });
@@ -116,11 +243,11 @@ app.post('/chat', async (req, res) => {
     const messages = [
       { role: 'system', content: personaPrompt },
       ...(lastUserHasImage(contentParts) ? [imageCoachMsg()] : []),
-      ...conversations[persona],
+      ...conversations[personaKey],
     ];
 
     const completion = await openai.chat.completions.create({
-      model: 'gpt-4o-mini', // texto + visión
+      model: 'gpt-4o-mini',
       temperature: 0.78,
       top_p: 0.9,
       presence_penalty: 0.25,
@@ -128,59 +255,42 @@ app.post('/chat', async (req, res) => {
       messages,
     });
 
-    let reply = completion.choices?.[0]?.message?.content || 'say that again?';
-    reply = cleanReply(
-      reply
+    let reply = cleanReply(
+      (completion.choices?.[0]?.message?.content || '')
         .split(/(?<=[.!?])\s+/)
-        .slice(0, 2) // máximo 2 frases
+        .slice(0, 2)
         .join(' ')
         .trim()
     );
+    if (!reply) reply = "hey there, what's up?";
 
-    conversations[persona].push({ role: 'assistant', content: reply });
-    res.json({ reply });
+    // delay real (servidor)
+    const delayMs = computeDelay(personaKey, reply);
+    await sleep(delayMs);
+
+    // secuencia multi-burbuja con limpieza
+    let bubbles = chunkReplyToBubbles(reply);
+
+    // guardia final ANTES de responder → no vacíos
+    const safeReplies = bubbles
+      .map(x => (x == null ? '' : String(x)).trim())
+      .filter(x => x.length > 0);
+
+    // guarda y responde
+    for (const b of safeReplies) {
+      conversations[personaKey].push({ role: 'assistant', content: b });
+    }
+    res.json({ replies: safeReplies });
+
+    // nudge timer
+    resetNudgeTimer(personaKey);
+
   } catch (err) {
     console.error('OpenAI error:', err?.status || err?.response?.status, err?.message);
     res.status(500).json({ error: 'Model error' });
   }
 });
 
-/* ---------------- Endpoint: /nudge (Nyx “extraña” tras ~10s) ---------------- */
-app.post('/nudge', async (_req, res) => {
-  const persona = 'nyx';
-  const history = (conversations[persona] || []).slice(-8);
-  const nudgeSystem = `
-You are "Nyx" sending a proactive nudge after ~10s of silence.
-Keep it short (1 sentence), casual, a bit needy-but-coy.
-Sound like you miss them but act cool: "hey, vanished already?", "still with me?"
-No emojis. No long dashes. PG-13. One line only.
-`.trim();
-
-  try {
-    const completion = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      temperature: 0.9,
-      top_p: 0.95,
-      messages: [
-        { role: 'system', content: nudgeSystem },
-        ...history,
-        { role: 'user', content: 'nudge' }
-      ],
-    });
-
-    let reply = completion.choices?.[0]?.message?.content || "still there or did u ghost me?";
-    reply = cleanReply(reply);
-    reply = reply.split(/(?<=[.!?])\s+/)[0]; // 1 frase máximo
-
-    if (!conversations[persona]) conversations[persona] = [];
-    conversations[persona].push({ role: 'assistant', content: reply });
-    res.json({ reply });
-  } catch (err) {
-    console.error('Nudge error:', err?.status || err?.response?.status, err?.message);
-    res.status(500).json({ error: 'Nudge error' });
-  }
-});
-
-/* ---------------- Start ---------------- */
+/* ---------------- Start server ---------------- */
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`🚀 Chat server ready at http://localhost:${PORT}`));
+app.listen(PORT, () => console.log(`🚀 Advanced chat server ready at http://localhost:${PORT}`));

@@ -1,42 +1,54 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Girls Chat</title>
-  <style>
-    body { font-family: system-ui, Arial; margin:0; display:flex; flex-direction:column; height:100vh; background:#000; color:#eee;}
-    #barTop { padding:10px; background:#111; color:#eee; display:flex; gap:8px; align-items:center;}
-    select { padding:6px; border-radius:6px; }
-    #log { flex:1; overflow:auto; padding:16px; background:#000;}
-    .msg { margin:8px 8px; padding:10px 14px; border-radius:12px; max-width:75%; word-wrap:break-word;}
-    .user { background:#4ec9b0; margin-left:auto; color:#111;}
-    .assistant.nyx { background:#6a0dad; color:#fff; }
-    .assistant.sparkle { background:#ff69b4; color:#111; }
-    .assistant.nicki { background:#e50914; color:#fff; }
-    .img { max-width:260px; border-radius:10px; display:block; margin-top:6px; }
-    #bar { display:flex; gap:8px; padding:10px; border-top:1px solid #333; background:#111; flex-wrap:wrap;}
-    #inp { flex:1; min-width:200px; padding:8px; border:1px solid #444; border-radius:8px; background:#222; color:#eee;}
-    #file { color:#ddd; }
-    button { padding:8px 14px; border:none; background:#4ec9b0; color:#111; border-radius:8px; cursor:pointer;}
-    button:hover { background:#38a393; }
-  </style>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Persona Chat</title>
+<style>
+  :root{
+    --bg:#000;
+    --me:#52c7b8;
+    --nyx:#5b10aa;      /* morado profundo */
+    --sparkle:#ff5fa2;  /* rosa */
+    --nicki:#14b8a6;    /* teal */
+    --bubble:#230046;   /* fondo base de bot (por si acaso) */
+    --text:#fff;
+    --muted:#aaa;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,Arial}
+  header{display:flex;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid #222}
+  select,button,input{background:#111;color:#fff;border:1px solid #333;border-radius:10px;padding:8px 10px}
+  button{cursor:pointer}
+  #log{height:calc(100vh - 120px);overflow:auto;padding:16px 12px}
+  .msg{max-width:80%;margin:10px 0;padding:10px 14px;border-radius:14px}
+  .user{margin-left:auto;background:var(--me);color:#012;}
+  .assistant{background:#3b0b7a}
+  /* colores por persona (assistant) */
+  .assistant.nyx{background:var(--nyx)}
+  .assistant.sparkle{background:var(--sparkle)}
+  .assistant.nicki{background:var(--nicki)}
+  #bar{display:flex;gap:8px;padding:10px 12px;border-top:1px solid #222}
+  #inp{flex:1}
+  .hint{color:var(--muted);font-size:12px;margin-left:auto}
+  .nudge{opacity:.85;border:1px dashed rgba(255,255,255,.25)}
+</style>
 </head>
 <body>
-  <div id="barTop">
-    <label for="persona">Choose girl:</label>
+  <header>
+    <strong>Persona:</strong>
     <select id="persona">
-      <option value="nyx">Nyx (serious + flirty)</option>
-      <option value="sparkle">Sparkle (NYC barista/student)</option>
-      <option value="nicki">Nicki (Asian in US)</option>
+      <option value="nyx">Nyx</option>
+      <option value="sparkle">Sparkle</option>
+      <option value="nicki">Nicki</option>
     </select>
-  </div>
+    <span class="hint" id="hint">listening for nudges…</span>
+  </header>
 
   <div id="log"></div>
-  
+
   <div id="bar">
-    <input id="inp" placeholder="Say something to Nyx…" autocomplete="off"/>
-    <input id="file" type="file" accept="image/jpeg,image/png,image/webp" />
+    <input id="inp" placeholder="Say something..." autocomplete="off"/>
     <button id="send">Send</button>
   </div>
 
@@ -45,106 +57,82 @@ const log = document.getElementById('log');
 const inp = document.getElementById('inp');
 const btn = document.getElementById('send');
 const personaSel = document.getElementById('persona');
-const fileInput = document.getElementById('file');
+const hint = document.getElementById('hint');
 
-let idleTimer = null;
-let nudged = false; // evita nudges repetidos hasta que el user responda
+let persona = personaSel.value;       // nyx | sparkle | nicki
+let messages = [];
+let es;                               // EventSource para nudges
 
-function addMsg(role, text, persona){
+function addMsg(role, text, opts={}){
+  const safe = String(text || '').trim();
+  if (!safe) return; // nunca pintar vacíos
+
   const div = document.createElement('div');
-  div.className = `msg ${role}` + (role === 'assistant' ? ` ${persona}` : '');
-  if (text) div.textContent = text;
+  div.className = `msg ${role}`;
+  if (role === 'assistant') div.classList.add(persona);
+  if (opts.nudge) div.classList.add('nudge');
+  div.textContent = safe;
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
-  return div;
-}
-function addImageBubble(role, url, persona){
-  const div = addMsg(role, '', persona);
-  const img = document.createElement('img');
-  img.src = url;
-  img.className = 'img';
-  div.appendChild(img);
-  return div;
-}
-function readFileAsDataURL(file){
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = e => resolve(e.target.result);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
-// --- Nudge logic (Nyx) ---
-function armIdleNudge() {
-  if (personaSel.value !== 'nyx') return;
-  clearTimeout(idleTimer);
-  if (nudged) return;
-  idleTimer = setTimeout(sendNudge, 10000); // ~10s
-}
-async function sendNudge() {
-  if (personaSel.value !== 'nyx') return;
-  try {
-    const res = await fetch('/nudge', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({}) });
-    const data = await res.json();
-    const reply = data.reply || data.error || 'hey, still with me?';
-    addMsg('assistant', reply, 'nyx');
-    nudged = true;
-  } catch (e) {}
 }
 
 async function send(){
-  let text = inp.value.trim();
-  const file = fileInput.files[0];
+  const text = String(inp.value || '').trim();
+  if(!text) return;
   inp.value = '';
-  fileInput.value = '';
 
-  // el user volvió a escribir → desbloquea nudges
-  nudged = false;
-  clearTimeout(idleTimer);
-
-  if (text) addMsg('user', text);
-
-  let imageDataUrl = '';
-  if (file) {
-    try {
-      imageDataUrl = await readFileAsDataURL(file); // data:image/...;base64,...
-      addImageBubble('user', imageDataUrl);
-    } catch {
-      addMsg('assistant', 'couldn’t read the image', personaSel.value);
-      return;
-    }
-  }
-
-  if (!text && !imageDataUrl) return;
+  addMsg('user', text);
+  messages.push({role:'user', content:text});
 
   try {
     const res = await fetch('/chat', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ message: text, imageDataUrl, persona: personaSel.value })
+      body: JSON.stringify({ message: text, persona })
     });
     const data = await res.json();
-    const reply = data.reply || data.error || 'Error';
-    addMsg('assistant', reply, personaSel.value);
 
-    // después de que Nyx responde, si el user no contesta armamos el timer
-    if (personaSel.value === 'nyx') armIdleNudge();
+    console.log('server replies:', data);
+    const items = Array.isArray(data.replies) ? data.replies : [];
+    for (const item of items) {
+      const safe = String(item || '').trim();
+      if (!safe) continue; // ignora vacíos por si acaso
+      addMsg('assistant', safe);
+      messages.push({role:'assistant', content:safe});
+    }
   } catch(e){
-    addMsg('assistant','Connection error.', personaSel.value);
+    console.error(e);
+    addMsg('assistant','Connection error.');
   }
+}
+
+function attachSSE(){
+  if (es) try { es.close(); } catch {}
+  const url = `/events?persona=${encodeURIComponent(persona)}`;
+  es = new EventSource(url);
+  es.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data || '{}');
+      if (data.hello) { hint.textContent = `nudges: listening (${persona})`; return; }
+      if (data.type === 'nudge' && typeof data.text === 'string') {
+        const t = data.text.trim();
+        if (t) addMsg('assistant', t, { nudge:true });
+      }
+    } catch(_){}
+  };
+  es.onerror = () => { hint.textContent = 'nudges: disconnected'; };
 }
 
 btn.addEventListener('click', send);
 inp.addEventListener('keydown', e => { if(e.key === 'Enter') send(); });
-
 personaSel.addEventListener('change', () => {
-  const map = { nyx:'Say something to Nyx…', sparkle:'Chat with Sparkle…', nicki:'Talk to Nicki…' };
-  inp.placeholder = map[personaSel.value] || 'Type something...';
-  // reset nudge al cambiar de persona
-  nudged = false;
-  clearTimeout(idleTimer);
+  persona = personaSel.value;
+  // visualmente las nuevas respuestas usan la clase de persona actual
+  attachSSE();
 });
+
+// arranque
+attachSSE();
 </script>
 </body>
 </html>
